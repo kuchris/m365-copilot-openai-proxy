@@ -68,6 +68,28 @@ _CDP_NUDGE_JS = """
 """
 
 
+_CDP_EVALUATE_TIMEOUT_SECONDS = 10.0
+
+
+async def _cdp_evaluate(ws, expression: str) -> dict:
+    # One deadline for the send and all incoming frames, not per-frame retries.
+    async with asyncio.timeout(_CDP_EVALUATE_TIMEOUT_SECONDS):
+        await ws.send(json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": expression, "returnByValue": True},
+        }))
+        while True:
+            response = json.loads(await ws.recv())
+            if response.get("id") != 1:
+                continue
+            if "error" in response:
+                raise RuntimeError("CDP evaluation failed")
+            if "exceptionDetails" in response.get("result", {}):
+                raise RuntimeError("CDP expression failed")
+            return response
+
+
 async def _cdp_extract_token(port: int, *, allow_nudge: bool = True) -> str | None:
     try:
         async with httpx.AsyncClient(timeout=1) as client:
@@ -81,8 +103,7 @@ async def _cdp_extract_token(port: int, *, allow_nudge: bool = True) -> str | No
 
     try:
         async with websockets.connect(tab["webSocketDebuggerUrl"]) as ws:
-            await ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": _CDP_JS}}))
-            result = json.loads(await ws.recv())
+            result = await _cdp_evaluate(ws, _CDP_JS)
             candidates = result.get("result", {}).get("result", {}).get("value") or []
             for token in candidates:
                 if _is_substrate_token(token):
@@ -90,6 +111,9 @@ async def _cdp_extract_token(port: int, *, allow_nudge: bool = True) -> str | No
             if not allow_nudge:
                 return None
             return await _cdp_nudge_and_wait_for_token(ws)
+    except TimeoutError:
+        print("CDP access-token evaluation timed out.")
+        return None
     except Exception:
         return None
 
